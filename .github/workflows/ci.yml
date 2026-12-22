@@ -90,5 +90,5 @@ jobs:
           grep -q 'export FOO=1' "$RUNNER_TEMP/rc"             # the rest of the file is kept
           bash -c "source '$RUNNER_TEMP/rc' 2>/dev/null; true"
           ./install.sh --uninstall --rc "$RUNNER_TEMP/rc"
-          ! grep -q 'codexhop shell-init' "$RUNNER_TEMP/rc"
+          if grep -q 'codexhop shell-init' "$RUNNER_TEMP/rc"; then echo "uninstall left the shell line"; exit 1; fi
           test ! -e "$RUNNER_TEMP/bin/codexhop"
