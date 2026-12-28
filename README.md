@@ -90,7 +90,7 @@ terminal keeps the live login.
 
 The session gets its own Codex home. That home holds the account's login and
 links to everything else in yours, so the session has your config, rules,
-skills and history, and `codex resume` sees the same conversations. When the
+skills and history, and `codex resume` lists the same conversations. When the
 session ends, a login it renewed is saved back.
 
 ### Azure, Bedrock and other providers
@@ -179,18 +179,32 @@ need it, and codexwatch opens no login file.
 
 ## What happens to sessions that are already open
 
-A hop changes the login new `codex` sessions start with. A session that is
-already open keeps the login it started with until that login's access token is
-within 5 minutes of running out, about 10 days after its last renewal. Then it
-stops with "signed in to another account. Please sign in again."
+With Codex 0.180, open windows follow the hop. Your `codex` windows, new ones
+included, run through one background server that keeps the login it started with,
+so writing a new login is not enough. codexhop restarts that server with Codex's
+own command, checks that it took the new login, and your windows reconnect to the
+same chats as the new account.
+
+If a chat has an answer running, the hop asks first, because Codex cuts off an
+answer that takes longer than another minute. Say no and nothing changes. To
+work as a second account while the answer runs, use `chop run`.
+
+`codex exec`, and windows opened with `-p`, `-c` or `--no-daemon`, do not use that
+server. They behave as every session did in older versions: each keeps the login
+it started with until that login's access token is within 5 minutes of running
+out, about 10 days after its last renewal. Then it stops with "signed in to
+another account. Please sign in again."
 
 The exception is two logins in one workspace: there the open session moves to
 the new login at that point.
 
-This was measured with Codex 0.160.1 and 0.166.0, and
+To reopen an earlier chat after a hop, run `codex resume` and pick it. In Codex
+0.180 `codex resume --last` only looks at chats started by the account you are
+on, and opens an empty one when it finds none.
+
+This was measured with Codex 0.160.1, 0.166.0 and 0.180.0, and
 [How it works](https://github.com/psychofict/codexhop/blob/main/docs/how-it-works.md#what-open-sessions-do)
-has the cases and the script. The hop tells you how long the open sessions have.
-Start a new session to move over; `codex resume` reopens the conversation in it.
+has the cases. The hop tells you how long such sessions have.
 
 When a session is about to renew the live login, the hop stops and says so. A
 hop that lands during that renewal can cost the account its login, because

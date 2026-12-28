@@ -56,8 +56,10 @@ later is newer, and an older copy never overwrites a newer one.
 
 ## What a hop does
 
-1. Stop if the target is open in a `run` session, or if an open `codex` session
-   is about to renew the live login. Both need `--yes` to go past.
+1. Stop if the target is open in a `run` session, if an open `codex` session is
+   about to renew the live login, or if a chat on Codex's background server has an
+   answer running. In a terminal the last one is a question. All need `--yes` to
+   go past without one.
 2. If the target's access token has run out, renew it and save the result, so
    the login works as it lands.
 3. Take Codex's own lock, an exclusive `flock` on `$CODEX_HOME/auth.lock`.
@@ -69,6 +71,8 @@ later is newer, and an older copy never overwrites a newer one.
 5. Write the target login into `auth.json`: a new file, mode 600, `fsync`, then
    `rename`.
 6. Release the lock and record the account as active.
+7. If Codex's background server is running, restart it with `codex app-server
+   daemon restart` and ask it which account it is on.
 
 codexhop also keeps a lock of its own, `codexhop/.lock`, so two codexhop
 commands never interleave their reads and writes. A command left waiting names
@@ -79,6 +83,45 @@ the command it waits for.
 A running Codex reads the login once and keeps it in memory. It reads
 `auth.json` again only when it renews, and then only if the file still holds the
 same workspace.
+
+### Windows on the background server
+
+Codex 0.180 runs its windows through one background server per Codex home,
+`codex app-server --listen unix://`. The first window starts it and it stays up
+after the last one closes. It is the server that holds the login, so on its own a
+new `auth.json` changes nothing: measured with Codex 0.180.0, a window opened
+after the swap still sent its requests as the old account.
+
+codexhop therefore restarts the server as the last step of a hop. In the same
+measurement the restart took under half a second, the open window reconnected to
+its chat, and its next request and those of new windows carried the new account.
+The restarted server is given the environment of the old one (on Linux), so the
+commands your chats run see the same `PATH` and variables as before.
+
+A restart in the middle of an answer waits for it, up to 60 seconds, and then
+Codex cuts it off. So codexhop asks the server first, over its own socket in the
+Codex home, which chats are busy. That is also how it reads the account the server
+is on. It sends nothing else there.
+
+| How Codex was started (0.180.0) | Uses the server |
+|---|---|
+| `codex`, also with `-m`, `-C`, `--search`, `--yolo` or `resume` | yes |
+| `codex` with `-c`, `-p` or `--no-daemon` | no |
+| `codex exec` | no |
+
+The measurements drove real Codex windows against a local stand-in for the
+backend on 28 December 2026.
+
+### Chats after a hop
+
+`codex resume` lists chats from every account, and any of them can be picked or
+opened by its id. `codex resume --last` only considers chats the current account
+started. When there is none, Codex 0.180.0 opens an empty chat without saying so.
+
+### Sessions with a login of their own
+
+These are `codex exec`, windows started as in the "no" rows above, and every
+session of a Codex without the server.
 
 [`session-follows-hop.py`](experiments/session-follows-hop.py) measured this. It
 runs a real `codex exec` against a local fake backend with the network cut off,
@@ -93,15 +136,13 @@ cases are about open sessions:
 | The hop landed while Codex was renewing A | A's renewed tokens were saved into `auth.json` under B's workspace id, and the session sent them with B's workspace | A's renewed tokens were dropped and the session went on as B |
 | B was another person in A's own workspace | at A's renewal the session took up B's login and went on as B | the same |
 
-So a hop changes the login for new sessions. An open session keeps its login
-until that login's access token is within 5 minutes of running out, about 10
-days after its last renewal, and then stops. The hop says how long the open
-sessions have.
+Such a session keeps its login until that login's access token is within 5
+minutes of running out, about 10 days after its last renewal, and then stops.
+The hop says how long it has.
 
-A new session starts on the new account, and `codex resume` reopens the
-conversation in it. When both logins are in one workspace, the open session
-moves to the new login at that point instead of stopping. To use two accounts at
-the same time, use `chop run`.
+When both logins are in one workspace, the open session moves to the new login
+at that point instead of stopping. To use two accounts at the same time, use
+`chop run`.
 
 The third row is why a hop stops when an open session is about to renew the
 live login. In both versions Codex had already traded A's refresh token for new
@@ -131,7 +172,7 @@ it open. In that case the session renews it.
 
 Every other entry of your real Codex home, except the per-login files listed
 below, is a symlink in the run home. So the session has your config, rules,
-skills, history, sessions and SQLite state, and `codex resume` sees the same
+skills, history, sessions and SQLite state, and `codex resume` lists the same
 threads in both.
 
 Codex follows a symlinked `config.toml` to the real file when it saves settings
@@ -142,10 +183,12 @@ codexhop's own markers as real files in its home (measured, the `run-home` case)
 
 The run home leaves out the login and what Codex keeps per login: the model list
 (`models_cache.json`, which differs by plan), the cloud config cache (bound to a
-user and workspace) and the app-server daemon's folders, which would carry the
-main login.
+user and workspace) and the background server's folders, which would carry the
+main login. So a run session with Codex 0.180 starts a server of its own.
 
-When the session ends, a login it renewed is saved back to the account. A marker
+When the account's last session ends, codexhop stops that server if no answer is
+running, since it holds a second copy of the login that could renew on its own. A
+login the session renewed is saved back to the account. A marker
 file in the run home names the real Codex home, so `codexhop` typed inside a run
 session still acts on your real setup.
 

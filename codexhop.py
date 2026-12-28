@@ -45,7 +45,8 @@ Now and then:
 
 Flags:
 
-  -y, --yes            never prompt; also overrides the open-session stops
+  -y, --yes            never prompt; also overrides the open-session stops (Codex cuts off an
+                       answer that runs for more than another minute)
   --long               more columns in the listing
   --json               machine-readable output (never a token)
   --no-cache, --fresh  ask the server for usage even if the last reading is under a minute old
@@ -64,7 +65,9 @@ codexhop keeps one copy of that file per account in
 $CODEX_HOME/codexhop/accounts/<name>.json and swaps the live one in and out,
 holding Codex's own auth.lock while it writes. Which account a login belongs to
 is read from the login itself (the email, user and workspace in its ID token),
-so listing, hopping and `whoami` need no network.
+so listing, hopping and `whoami` need no network. Codex 0.180 runs its windows
+through one background server that keeps its login, so a hop restarts that server
+and open windows carry on as the new account.
 
 Environment: CODEX_HOME (default ~/.codex), CODEXHOP_DIR (default
 $CODEX_HOME/codexhop), CODEXHOP_OFFLINE=1 to never use the network,
@@ -84,6 +87,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -92,7 +96,7 @@ import time
 import unicodedata
 import urllib.parse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROG = "codexhop"
 DEFAULT_ALIAS = "chop"
 
@@ -975,7 +979,7 @@ def running_codex() -> list[tuple[int, str | None]]:
             entries = [e for e in os.listdir("/proc") if e.isdigit() and e != me]
         except OSError:
             entries = []
-        found = {e for e in entries if is_codex(_cmdline(e))}
+        found = {e for e in entries if is_codex(_cmdline(e)) and codex_kind(e) != "updater"}
         return sorted((int(p), _proc_home(p)) for p in found if _ppid(p) not in found)
     if not shutil.which("pgrep"):  # macOS and anything else without /proc
         return []
@@ -983,7 +987,41 @@ def running_codex() -> list[tuple[int, str | None]]:
         out = subprocess.run(["pgrep", "-x", "codex"], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return []
-    return [(int(p), None) for p in out.split() if p.isdigit() and p != me]
+    return [(int(p), None) for p in out.split() if p.isdigit() and p != me and codex_kind(p) != "updater"]
+
+
+# What makes a `codex` run on its own instead of on the shared background server,
+# as measured on Codex 0.180.0: these options, and every command but these two.
+OWN_LOGIN_FLAGS = {"--no-daemon", "-c", "--config", "-p", "--profile", "--oss", "--local-provider",
+                   "--enable", "--disable", "--remote"}
+WINDOW_COMMANDS = {"resume", "fork"}
+
+
+def codex_kind(pid) -> str:
+    """What a codex process is: "server" (the shared background server), "updater"
+    (the server's own helper, which has no login), "window" (a screen that works
+    through the server while there is one) or "own" (it holds a login itself).
+    Anything unclear counts as "own"."""
+    argv = _cmdline(str(pid))
+    if not argv and not os.path.isdir("/proc"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            argv = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True,
+                                  timeout=5).stdout.split()
+    if not is_codex(argv):
+        return "own"
+    args = argv[1 if os.path.basename(argv[0]) in ("codex", "codex.exe") else 2:]
+    if args[:2] == ["app-server", "daemon"]:
+        return "updater"
+    if args[:1] == ["app-server"] and any(a.split("=")[-1].startswith("unix://") for a in args):
+        return "server"
+    for a in args:
+        if a == "--":
+            break
+        if a.split("=")[0] in OWN_LOGIN_FLAGS or re.match(r"-[cp].", a):
+            return "own"
+        if a in (PROFILE_COMMANDS | OTHER_COMMANDS) - WINDOW_COMMANDS:
+            return "own"
+    return "window"
 
 
 def live_codex_pids() -> list[int]:
@@ -1029,6 +1067,250 @@ def open_sessions_note(pids: list[int], was: str | None, old: dict, new: dict, n
         f"{YELLOW}note:{OFF} {len(pids)} codex session(s) open (pid {', '.join(map(str, pids))}) keep using "
         f"{held} until it is next due for renewal{soon}, {then}."
     )
+
+
+# ------------------------------------------------- Codex's shared background server
+#
+# Codex 0.180 runs its windows through one background server per Codex home
+# (`codex app-server --listen unix://`), which outlives the windows and keeps the
+# login it started with. Changing auth.json is not enough there: every window,
+# new ones included, goes on as the old account until the server restarts. So a
+# hop restarts it, with Codex's own command. Open windows reconnect to the same
+# chat. An answer that is running gets up to a minute from Codex and is then cut
+# off, so a hop asks the server first whether there is one.
+#
+# The server speaks JSON-RPC over a WebSocket on a Unix socket in the Codex home.
+# codexhop only reads from it: which account it is on, and which chats are busy.
+
+SERVER_SOCKET = os.path.join("app-server-control", "app-server-control.sock")
+SERVER_WAIT_S = 80.0  # Codex gives a running answer 60 seconds before it stops
+
+
+class _ServerCall:
+    """Just enough of a WebSocket client to put a few questions to the server."""
+
+    def __init__(self, sock, seconds: float = 5.0):
+        self.sock, self.buf, self.n = sock, b"", 0
+        self.until = time.monotonic() + seconds
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall(("GET /rpc HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self.buf:
+            self._more()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n", 1)[0] + b" ":
+            raise ValueError("not a WebSocket")
+        self.ask("initialize", {"clientInfo": {"name": PROG, "version": VERSION}})
+        self._send({"method": "initialized"})
+
+    def _more(self):
+        self.sock.settimeout(max(0.05, self.until - time.monotonic()))
+        got = self.sock.recv(65536)
+        if not got:
+            raise OSError("the server hung up")
+        self.buf += got
+
+    def _take(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            self._more()
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send(self, msg: dict):
+        data, mask = json.dumps(msg).encode(), os.urandom(4)
+        size = bytes([0x80 | len(data)]) if len(data) < 126 else b"\xfe" + len(data).to_bytes(2, "big")
+        self.sock.sendall(b"\x81" + size + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(data)))
+
+    def _receive(self) -> dict:
+        text = b""
+        while True:
+            first, second = self._take(2)
+            size = second & 127
+            if size >= 126:
+                size = int.from_bytes(self._take(2 if size == 126 else 8), "big")
+            data, kind = self._take(size), first & 15
+            if kind == 8:
+                raise OSError("the server closed the connection")
+            if kind in (0, 1, 2):
+                text += data
+                if first & 128:
+                    return json.loads(text)
+
+    def ask(self, method: str, params: dict) -> dict:
+        self.n += 1
+        self._send({"id": self.n, "method": method, "params": params})
+        while True:
+            msg = self._receive()
+            if msg.get("id") == self.n and "method" not in msg:
+                if "result" not in msg:
+                    raise LookupError(method)
+                return msg["result"]
+
+
+def codex_server(home: str = CODEX_HOME) -> dict | None:
+    """The background server of this Codex home, or None when none is running.
+
+    {"account": who it is signed in as ({} for nobody, None if it did not say),
+    "busy": how many chats have an answer running, None if it did not say}.
+    """
+    if not hasattr(socket, "AF_UNIX"):
+        return None
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        try:
+            # Codex leaves a short link here, because a socket's path has a length limit.
+            sock.connect(os.path.realpath(os.path.join(home, SERVER_SOCKET)))
+        except OSError:
+            return None  # no socket, or one left behind by a server that has stopped
+        state: dict = {"account": None, "busy": None}
+        try:
+            call = _ServerCall(sock)
+            state["account"] = call.ask("account/read", {}).get("account") or {}
+            busy, unclear, cursor = 0, False, None
+            while True:
+                page = call.ask("thread/loaded/list", {"cursor": cursor} if cursor else {})
+                for thread in page["data"]:
+                    try:
+                        status = call.ask("thread/read", {"threadId": thread})["thread"]["status"]["type"]
+                        busy += status == "active"
+                    except LookupError:
+                        unclear = True
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            state["busy"] = None if unclear and not busy else busy
+        except (OSError, ValueError, LookupError, TypeError, AttributeError):
+            pass
+    return state
+
+
+def server_who(server: dict) -> str:
+    account = server["account"] or {}
+    if account.get("type") == "apiKey":
+        return "an API key"
+    return account.get("email") or "nobody"
+
+
+def server_elsewhere(server: dict, ident: dict) -> bool:
+    """True when the server is certainly signed in as somebody else than this login.
+
+    It gives an email and no workspace, so two workspaces under one email, or two
+    API keys, look the same here. A server on Bedrock or Vertex uses no login of ours.
+    """
+    account = server["account"]
+    if account is None:
+        return False
+    kind = account.get("type")
+    if kind == "chatgpt":
+        theirs, ours = account.get("email"), ident.get("email")
+        return ident.get("kind") == "apikey" or bool(theirs and ours and theirs.lower() != ours.lower())
+    return not account or (kind == "apiKey" and ident.get("kind") != "apikey")
+
+
+def _server_command(what: str, home: str, env_: dict) -> str | None:
+    """Run `codex app-server daemon <what>`. None if it worked, else what went wrong."""
+    codex = shutil.which("codex")
+    if not codex:
+        return "`codex` is not on your PATH"
+    try:
+        p = subprocess.run([codex, "app-server", "daemon", what], stdin=subprocess.DEVNULL, text=True,
+                           capture_output=True, env=env_, cwd=home, timeout=SERVER_WAIT_S)
+    except subprocess.TimeoutExpired:
+        return f"`codex app-server daemon {what}` took longer than {SERVER_WAIT_S:.0f} seconds"
+    except OSError as e:
+        return str(e)
+    said = (p.stderr or p.stdout).strip().splitlines()
+    return None if p.returncode == 0 else (said[-1][:300] if said else f"exit {p.returncode}")
+
+
+def _server_pids(home: str, kind: str) -> list[int]:
+    """The background server of this home, or its updater. Needs /proc to know the home."""
+    if not os.path.isdir("/proc"):
+        return []
+    real = os.path.realpath(home)
+    return [int(p) for p in os.listdir("/proc")
+            if p.isdigit() and is_codex(_cmdline(p)) and codex_kind(p) == kind
+            and os.path.realpath(_proc_home(p) or "/") == real]
+
+
+def _server_environ() -> dict:
+    """The environment to restart the server with: the one it has now.
+
+    Commands Codex runs in a chat inherit the server's environment. A hop from
+    another terminal, or from a desktop applet, must not swap its PATH and keys.
+    Without /proc it is this shell's.
+    """
+    for pid in _server_pids(CODEX_HOME, "server"):
+        with contextlib.suppress(OSError):
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                pairs = [e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e]
+            if pairs:
+                return {os.fsdecode(k): os.fsdecode(v) for k, v in pairs}
+    return {**os.environ, "CODEX_HOME": CODEX_HOME}
+
+
+def agree_to_restart(server: dict, name: str, yes: bool):
+    """Before a hop: stop here if the restart could cut off an answer nobody agreed to lose."""
+    busy = server["busy"]
+    if busy == 0:
+        return
+    what = f"{busy} codex chat(s) still have an answer running" if busy else \
+        "I could not see whether a codex chat still has an answer running"
+    cut = "a hop restarts the server all codex windows share, which cuts off an answer after another minute"
+    if yes:
+        if busy:
+            info(f"{DIM}{what}; Codex waits up to a minute for it.{OFF}")
+    elif sys.stdin.isatty():
+        if not confirm(f"{what}: {cut}. Hop now?", yes):
+            die("aborted; nothing changed")
+    else:
+        die(f"{what}, so nothing has changed: {cut}. Hop when it has finished, use `{PROG} run {name}` "
+            f"beside it, or pass --yes.")
+
+
+def move_server(name: str, ident: dict) -> bool:
+    """Restart the background server so it takes up the login just written, and check
+    that it did. False, with the reason printed, when windows are still on the old one."""
+    err = _server_command("restart", CODEX_HOME, _server_environ())
+    server, until = codex_server(), time.monotonic() + 5
+    while err is None and time.monotonic() < until and (not server or server["account"] is None):
+        time.sleep(0.2)
+        server = codex_server()
+    if err is None and server and not server_elsewhere(server, ident):
+        return True
+    if not server:
+        info(f"{RED}error:{OFF} Codex's background server stopped and did not come back"
+             f"{f' ({err})' if err else ''}. Close your open `codex` windows and start `codex` again: it "
+             f"starts as '{name}', and `codex resume` picks a chat back up.")
+        return False
+    why = err or f"it is still signed in as {server_who(server)}"
+    info(f"{RED}error:{OFF} the login is now '{name}', but Codex's background server did not take it up "
+         f"({why}), so `codex` windows are still on the old account. `{PROG} {name}` tries again; "
+         f"`codex app-server daemon restart` does it by hand.")
+    return False
+
+
+def stop_run_server(name: str):
+    """Stop the background server that ended `run` sessions of this account left behind.
+
+    It holds a second copy of the login, which would renew on its own and sign the
+    first one out. Left alone while a session is open or an answer is running."""
+    home = run_home(name)
+    if run_pids(name) or not os.path.isdir(home):
+        return
+    server = codex_server(home)
+    if server:
+        if server["busy"] != 0:
+            info(f"{YELLOW}note:{OFF} a chat from `{PROG} run {name}` is still working in the background, so "
+                 f"its server stays up. `{PROG} doctor --fix` stops it once the chat has finished.")
+            return
+        err = _server_command("stop", home, {**os.environ, "CODEX_HOME": home})
+        if err:
+            info(f"{YELLOW}note:{OFF} could not stop the background server of `{PROG} run {name}`: {err}")
+            return
+    for pid in _server_pids(home, "updater"):  # it outlives the server, and this home is codexhop's own
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
 
 
 def env_overrides() -> list[str]:
@@ -1266,6 +1548,7 @@ def remove_run_home(name: str):
     home = run_home(name)
     if not os.path.isdir(home):
         return
+    stop_run_server(name)
     for root, dirs, files in os.walk(home, topdown=False, followlinks=False):
         for f in files:
             os.remove(os.path.join(root, f))
@@ -1337,6 +1620,7 @@ def cmd_run(name=None, rest=None, **_):
         try:
             _unregister_pid(name, proc.pid)
             with lock():
+                stop_run_server(name)
                 if capture_run_login(name):
                     info(f"{DIM}saved the renewed login for {name}{OFF}")
         finally:
@@ -2568,6 +2852,7 @@ def cmd_renew(name=None, yes=False, **_):
                   f"pid {', '.join(map(str, pids))} (--yes overrides)")
             continue
         if not pids:
+            stop_run_server(n)
             capture_run_login(n)  # a session that has ended may hold the newer login
         doc = effective_logins([n], cur, peek_json(AUTH_FILE))[n]
         if identity(doc).get("kind") != "chatgpt":
@@ -2620,6 +2905,13 @@ def cmd_use(name=None, yes=False, **_):
                   f"left provider {left}")
         else:
             print(f"already on {GREEN}{name}{OFF} ({who(tid)})")
+        server = codex_server()
+        if server and server_elsewhere(server, tid):  # a hop that did not reach it
+            was = server_who(server)
+            agree_to_restart(server, name, yes)
+            if not move_server(name, tid):
+                sys.exit(1)
+            print(f"{DIM}`codex` windows were still on {was}; they are on this account now.{OFF}")
         return
 
     pids = run_pids(name)
@@ -2630,6 +2922,7 @@ def cmd_use(name=None, yes=False, **_):
             f"session first, or pass --yes."
         )
     if not pids:
+        stop_run_server(name)
         capture_run_login(name)  # a session that has ended may hold the newer login
         target = load_account(name)
 
@@ -2638,15 +2931,23 @@ def cmd_use(name=None, yes=False, **_):
     # tokens never reach a file codexhop reads (measured: Codex 0.166 drops them,
     # 0.160 writes them under the new login's workspace) and the old refresh
     # token is already spent. Inside the window, wait for that request first.
+    # The background server is about to be restarted, so when it is idle it has no
+    # request to wait for.
     codex_live = live_codex_pids()
+    server = codex_server()
+    own = [p for p in codex_live if not server or codex_kind(p) == "own"]
+    busy = own if server and server["busy"] == 0 else codex_live
     due = codex_renews_at(live) if live else None
-    if codex_live and due is not None and due - time.time() < 60 and not yes:
+    if busy and due is not None and due - time.time() < 60 and not yes:
         die(
-            f"the live login ({who(lid)}) is due for renewal and {len(codex_live)} codex session(s) have it "
-            f"open (pid {', '.join(map(str, codex_live))}). The next request one of them makes renews it, "
+            f"the live login ({who(lid)}) is due for renewal and {len(busy)} codex session(s) have it "
+            f"open (pid {', '.join(map(str, busy))}). The next request one of them makes renews it, "
             f"and a hop that lands during that renewal can cost the account its login. Hop once that "
             f"session has made its next request, or close it first, or pass --yes."
         )
+
+    if server:
+        agree_to_restart(server, name, yes)
 
     # Hand over a login that works as it lands. Codex would renew a spent access
     # token itself on its next request, but `whoami` and a statusline would
@@ -2659,7 +2960,7 @@ def cmd_use(name=None, yes=False, **_):
         else:
             info(f"{YELLOW}note:{OFF} could not renew '{name}' first ({err}); hopping to the saved copy")
 
-    version = codex_version() if codex_live else None
+    version = codex_version() if own else None
     was = active_name()
     # The network work is done. From here to the write we hold Codex's lock and
     # read the live login again: Codex may have renewed it since we first looked,
@@ -2673,13 +2974,21 @@ def cmd_use(name=None, yes=False, **_):
     left = clear_provider_ptr()
     print(f"switched to {GREEN}{name}{OFF} ({who(tid)}, {tid.get('plan') or '?'})"
           + (f"; left provider {left}" if left else ""))
-    if codex_live and version and version < CODEX_CHECKS_RENEWAL:
+    moved = move_server(name, tid) if server else True
+    if own and version and version < CODEX_CHECKS_RENEWAL:
         info(
             f"{YELLOW}note:{OFF} Codex {vstr(version)} can save an open session's renewal over the new "
             f"login. `{PROG} doctor` checks for that; Codex {vstr(CODEX_CHECKS_RENEWAL)} or later cannot."
         )
-    open_sessions_note(codex_live, was, live, target, name)
-    print(f"{DIM}new `codex` sessions start as this account.{OFF}")
+    open_sessions_note(own, was, live, target, name)
+    if not moved:
+        sys.exit(1)
+    windows = len([p for p in codex_live if codex_kind(p) == "window"]) if server else 0
+    print(f"{DIM}{f'{windows} open `codex` window(s) carry on as this account; ' if windows else ''}"
+          f"new `codex` sessions start as this account.{OFF}")
+    if server and not windows:
+        print(f"{DIM}`codex resume` lists earlier chats from every account; `resume --last` only looks at "
+              f"this one's.{OFF}")
 
 
 def cmd_add(name=None, yes=False, rest=None, **_):
@@ -2749,6 +3058,13 @@ def cmd_add(name=None, yes=False, rest=None, **_):
                 print(f"saved {GREEN}{name}{OFF} ({who(ident)}, {plan}) and replaced the live copy of it")
             else:
                 print(f"saved {GREEN}{name}{OFF} ({who(ident)}, {plan}). Hop to it with `{PROG} {name}`.")
+        server = None if live else codex_server()
+        if server and server_elsewhere(server, ident):
+            if server["busy"] == 0:
+                move_server(name, ident)
+            else:
+                info(f"{YELLOW}note:{OFF} open `codex` windows are still on {server_who(server)}; "
+                     f"`{PROG} {name}` moves them over once the running answer has finished.")
     if hung_up:
         info(f"{DIM}(the terminal went away, but the login was saved){OFF}")
 
@@ -2975,8 +3291,31 @@ def cmd_doctor(fix=False, as_json=False, **_):
             note("warn", f"stale file {f} (it can hold a login); --fix removes it")
 
     pids = live_codex_pids()
+    server = codex_server()
+    windows = [p for p in pids if server and codex_kind(p) == "window"]
+    pids = [p for p in pids if not server or codex_kind(p) == "own"]
+    if server:
+        if live and server_elsewhere(server, lid):
+            msg = (f"Codex's background server is signed in as {server_who(server)} while the live login is "
+                   f"{who(lid)}, so `codex` windows work as {server_who(server)}")
+            if fix and server["busy"] == 0 and move_server(cur or "live", lid):
+                note("warn", msg, "restarted the server")
+            else:
+                note("error", f"{msg}; "
+                     + ("--fix restarts it" if server["busy"] == 0 else
+                        "a chat has an answer running, so once that has finished run --fix"))
+        else:
+            note("info", f"Codex's background server is running on the live login, with "
+                         f"{len(windows)} window(s) open")
     if pids:
         note("info", f"{len(pids)} codex session(s) open on the live login (pid {', '.join(map(str, pids))})")
+    for n in names:
+        if not run_pids(n) and codex_server(run_home(n)):
+            msg = f"a `{PROG} run {n}` session has ended, but its background server still holds that login"
+            if fix:
+                stop_run_server(n)
+            note("warn", msg if fix else f"{msg}; --fix stops it",
+                 "stopped" if fix and not codex_server(run_home(n)) else None)
 
     if as_json:
         print(json.dumps({

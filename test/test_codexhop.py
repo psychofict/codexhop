@@ -12,12 +12,14 @@ the same suite checks the oldest supported Python: TEST_PYTHON=python3.9.
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.server
 import importlib.util
 import json
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -26,6 +28,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "codexhop.py")
@@ -175,12 +178,123 @@ FAKE_CODEX = textwrap.dedent('''\
             with open(src) as f, open(os.path.join(home, "auth.json"), "w") as g:
                 g.write(f.read())
         sys.exit(0)
+    if sys.argv[1:3] == ["app-server", "daemon"]:
+        if os.environ.get("FAKE_SERVER_FAIL"):
+            sys.exit("Error: the server would not budge")
+        if sys.argv[3] == "stop":
+            os.remove(os.path.join(home, "app-server-control", "app-server-control.sock"))
+        else:
+            open(os.path.join(home, "daemon-restart"), "w").close()
+        sys.exit(0)
     rotate = os.environ.get("FAKE_CODEX_ROTATE")
     if rotate:
         with open(rotate) as f, open(os.path.join(home, "auth.json"), "w") as g:
             g.write(f.read())
     sys.exit(int(os.environ.get("FAKE_CODEX_EXIT", "0")))
 ''')
+
+
+class FakeCodexServer:
+    """Codex's shared background server: JSON-RPC over a WebSocket on a Unix socket.
+
+    It keeps the login it started with, as Codex 0.180 does. The stand-in `codex`
+    leaves a file for `daemon restart`, which this acts on at the next connection,
+    and removes the socket for `daemon stop`. Codex links its socket to a short
+    path, so this does too.
+    """
+
+    def __init__(self, home: str, busy=0, dumb=False):
+        self.home, self.busy, self.dumb = home, busy, dumb
+        self.asked: list = []
+        self.dir = tempfile.mkdtemp(prefix="chs", dir="/tmp")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(os.path.join(self.dir, "s"))
+        self.sock.listen(8)
+        os.makedirs(os.path.join(home, "app-server-control"), exist_ok=True)
+        self.link = os.path.join(home, "app-server-control", "app-server-control.sock")
+        os.symlink(os.path.join(self.dir, "s"), self.link)
+        self._start()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _start(self):
+        try:
+            with open(os.path.join(self.home, "auth.json")) as f:
+                self.login = json.load(f)
+        except OSError:
+            self.login = {}
+
+    def account(self):
+        if self.login.get("auth_mode") == "apikey":
+            return {"type": "apiKey"}
+        if not self.login:
+            return None
+        claims = self.login["tokens"]["id_token"].split(".")[1]
+        email = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["email"]
+        return {"type": "chatgpt", "email": email, "planType": "plus"}
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn, contextlib.suppress(OSError, ValueError):
+                told = os.path.join(self.home, "daemon-restart")
+                if os.path.exists(told):
+                    os.remove(told)
+                    self._start()
+                    self.busy = 0
+                if self.dumb:
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    continue
+                self._talk(conn, conn.makefile("rb"))
+
+    def _talk(self, conn, f):
+        while f.readline().strip():
+            pass
+        conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+        while True:
+            head = f.read(2)
+            if len(head) < 2:
+                return
+            size = head[1] & 127
+            if size == 126:
+                size = int.from_bytes(f.read(2), "big")
+            mask, data = f.read(4), f.read(size)
+            msg = json.loads(bytes(c ^ mask[i % 4] for i, c in enumerate(data)))
+            if "id" not in msg:
+                continue
+            method, params = msg["method"], msg["params"]
+            self.asked.append(method)
+            if method == "account/read":
+                result = {"account": self.account(), "requiresOpenaiAuth": True}
+            elif method == "thread/loaded/list":  # two pages, the busy chats on the second
+                first = not params.get("cursor")
+                result = {"data": ["idle"] if first else [f"t{i}" for i in range(self.busy)],
+                          "nextCursor": "more" if first else None}
+            elif method == "thread/read":
+                kind = "idle" if params["threadId"] == "idle" else "active"
+                result = {"thread": {"status": {"type": kind}, "preview": "x" * 300}}
+            else:
+                result = {}
+            # A notification first, then the answer in two fragments, as a real one may.
+            self._frame(conn, 0x81, {"method": "account/updated", "params": {}})
+            text = json.dumps({"id": msg["id"], "result": result}).encode()
+            self._frame(conn, 0x01, text[:9])
+            self._frame(conn, 0x80, text[9:])
+
+    @staticmethod
+    def _frame(conn, first: int, data):
+        data = data if isinstance(data, bytes) else json.dumps(data).encode()
+        size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + len(data).to_bytes(2, "big")
+        conn.sendall(bytes([first]) + size + data)
+
+    def stop(self):
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
 
 
 # ------------------------------------------------------------------- the tests
@@ -373,6 +487,20 @@ class Identity(unittest.TestCase):
             self.assertIsNone(self.m.config_value("chatgpt_base_url", f.name))
         finally:
             os.remove(f.name)
+
+    def test_which_codex_processes_go_through_the_server(self):
+        for args, kind in {
+            "": "window", "-m gpt-6.2": "window", "--search": "window", "resume --last": "window",
+            "--yolo fix the tests": "window", "-C /src": "window", "-- -c is a flag": "window",
+            "-p work": "own", "-pwork": "own", "-c a=b": "own", "--config=a=b": "own",
+            "--no-daemon": "own", "exec hi": "own", "-m gpt-6.2 exec hi": "own", "review": "own",
+            "app-server": "own", "app-server --listen stdio://": "own",
+            "app-server --listen unix:// --analytics-default-enabled": "server",
+            "app-server --listen=unix://": "server", "app-server daemon pid-update-loop": "updater",
+        }.items():
+            for start in (["/usr/bin/codex"], ["node", "/lib/codex.js"]):
+                with mock.patch.object(self.m, "_cmdline", return_value=start + args.split()):
+                    self.assertEqual(self.m.codex_kind(1), kind, args)
 
 
 class SaveListWhoami(Base):
@@ -596,6 +724,132 @@ class Hop(Base):
         self.assertEqual(self.live(), key)
         self.run_tool("ann")
         self.assertEqual(self.live()["auth_mode"], "chatgpt")
+
+
+@unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Codex's background server needs Unix sockets")
+class SharedServer(Base):
+    """Codex 0.180 runs every window through one server that keeps its login."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_live(login(**A))
+        self.save("ann", self.live())
+        self.save("bob", login(**B))
+
+    def serve(self, home=None, **kw) -> FakeCodexServer:
+        server = FakeCodexServer(home or self.codex_home, **kw)
+        self.addCleanup(server.stop)
+        return server
+
+    def daemon_calls(self) -> list:
+        return [(c["argv"][2], c["home"]) for c in self.codex_calls() if c["argv"][:1] == ["app-server"]]
+
+    def test_a_hop_restarts_the_server_so_windows_follow(self):
+        server = self.serve()
+        p = self.run_tool("bob")
+        self.assertEqual(self.daemon_calls(), [("restart", self.codex_home)])
+        self.assertEqual(server.account()["email"], B["email"])
+        self.assertIn("new `codex` sessions start as this account", p.stdout)
+        self.assertEqual(p.stderr, "")
+
+    def test_without_a_server_nothing_is_restarted(self):
+        self.run_tool("bob")
+        self.assertEqual(self.daemon_calls(), [])
+
+    def test_a_socket_nobody_answers_on_is_no_server(self):
+        self.serve().stop()
+        self.run_tool("bob")
+        self.assertEqual(self.daemon_calls(), [])
+
+    def test_a_running_answer_stops_the_hop_before_anything_changes(self):
+        self.serve(busy=2)
+        before = self.live()
+        p = self.run_tool("bob", code=1)
+        self.assertIn("2 codex chat(s) still have an answer running", p.stderr)
+        self.assertIn("codexhop run bob", p.stderr)
+        self.assertEqual((self.live(), self.daemon_calls()), (before, []))
+        self.run_tool("bob", "--yes")
+        self.assertEqual(self.live()["tokens"]["account_id"], "ws-b")
+        self.assertEqual(self.daemon_calls(), [("restart", self.codex_home)])
+
+    def test_a_server_that_cannot_be_read_counts_as_busy(self):
+        self.serve(dumb=True)
+        p = self.run_tool("bob", code=1)
+        self.assertIn("could not see whether", p.stderr)
+        self.assertEqual(self.live()["tokens"]["account_id"], "ws-a")
+
+    def test_a_failed_restart_is_said_and_the_same_hop_tries_again(self):
+        server = self.serve()
+        p = self.run_tool("bob", code=1, env={"FAKE_SERVER_FAIL": "1"})
+        self.assertIn("would not budge", p.stderr)
+        self.assertIn("still on the old account", p.stderr)
+        self.assertNotIn("start as this account", p.stdout)
+        p = self.run_tool("bob")
+        self.assertIn("already on bob", p.stdout)
+        self.assertIn(f"still on {A['email']}", p.stdout)
+        self.assertEqual(server.account()["email"], B["email"])
+        self.run_tool("bob")  # in step now, so nothing to restart
+        self.assertEqual(len(self.daemon_calls()), 2)
+
+    def test_an_idle_server_does_not_hold_up_a_hop_near_a_renewal(self):
+        due = login(**A, life=30)
+        self.set_live(due)
+        self.save("ann", due)
+        self.serve()
+        self.run_tool("bob")
+        self.assertEqual(self.live()["tokens"]["account_id"], "ws-b")
+
+    def test_a_hop_to_an_api_key_and_back_moves_the_server_too(self):
+        server = self.serve()
+        self.save("key", {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-proj-abcd1234"})
+        self.run_tool("key")
+        self.assertEqual(server.account(), {"type": "apiKey"})
+        self.run_tool("ann")
+        self.assertEqual(server.account()["email"], A["email"])
+
+    def test_doctor_finds_a_server_on_another_login_and_restarts_it(self):
+        server = self.serve()
+        self.set_live(login(**B))
+        p = self.run_tool("doctor", code=1)
+        self.assertIn(f"signed in as {A['email']} while the live login is {B['email']}", p.stdout)
+        p = self.run_tool("doctor", "--fix")
+        self.assertIn("restarted the server", p.stdout)
+        self.assertEqual(server.account()["email"], B["email"])
+        self.assertIn("no problems found", self.run_tool("doctor").stdout)
+
+    def test_doctor_leaves_a_busy_server_alone(self):
+        self.serve(busy=1)
+        self.set_live(login(**B))
+        p = self.run_tool("doctor", "--fix", code=1)
+        self.assertIn("a chat has an answer running", p.stdout)
+        self.assertEqual(self.daemon_calls(), [])
+
+    def test_the_first_login_added_reaches_a_signed_out_server(self):
+        os.remove(os.path.join(self.codex_home, "auth.json"))
+        server = self.serve()
+        self.assertIsNone(server.account())
+        new = os.path.join(self.tmp, "new.json")
+        self.write(new, login(email="cat@example.com", user="user-c", account="ws-c"))
+        self.run_tool("add", "cat", env={"FAKE_CODEX_LOGIN": new})
+        self.assertEqual(server.account()["email"], "cat@example.com")
+
+    def test_the_server_a_run_session_leaves_behind_is_stopped(self):
+        home = os.path.join(self.store, "run", "bob")
+        os.makedirs(home)
+        self.serve(home)
+        p = self.run_tool("doctor")
+        self.assertIn("a `codexhop run bob` session has ended", p.stdout)
+        self.run_tool("run", "bob")
+        self.assertEqual(self.daemon_calls(), [("stop", home)])
+        self.assertNotIn("has ended", self.run_tool("doctor").stdout)
+
+    def test_a_run_server_that_is_still_answering_is_left_alone(self):
+        home = os.path.join(self.store, "run", "bob")
+        os.makedirs(home)
+        self.serve(home, busy=1)
+        p = self.run_tool("run", "bob")
+        self.assertIn("still working in the background", p.stderr)
+        self.assertEqual(self.daemon_calls(), [])
 
 
 class Renew(Base):

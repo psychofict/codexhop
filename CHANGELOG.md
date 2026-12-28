@@ -6,6 +6,36 @@ All notable changes to codexhop are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-28
+
+### Fixed
+
+- A hop did not reach `codex` windows on Codex 0.180. Those windows, new ones
+  included, run through one background server that keeps the login it started
+  with, so they went on as the old account while codexhop said they had moved. A
+  hop now restarts that server with `codex app-server daemon restart` and checks
+  which account it is on. Open windows stay in their chat and carry on as the new
+  account.
+- `chop run` left Codex's background server for that account running, with a copy
+  of its login, after the session had ended. It is stopped now, unless an answer
+  is still running in it.
+- The docs said `codex resume` reopens a chat after a hop, without saying that
+  `codex resume --last` only looks at chats of the account you are on.
+
+### Added
+
+- When a chat has an answer running, a hop asks before it restarts the server,
+  because Codex cuts off an answer that takes longer than another minute. Without
+  a terminal it stops with nothing changed. `--yes` goes ahead.
+- `chop doctor` reports a background server that is signed in as somebody else
+  than the live login, and one a finished `chop run` session left behind. `--fix`
+  puts both right.
+
+### Changed
+
+- The note about open sessions keeping their old login is only shown for sessions
+  that do: `codex exec`, and windows opened with `-p`, `-c` or `--no-daemon`.
+
 ## [1.1.0] - 2026-11-09
 
 ### Added

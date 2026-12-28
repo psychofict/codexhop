@@ -22,14 +22,20 @@ Hops to that account: files the live login under the account it belongs to,
 then writes the saved login into `auth.json`. New `codex` sessions start as the
 new account.
 
-Sessions that are already open keep the login they started with, and the hop
-says what happens to them and when (see
-[how it works](how-it-works.md#what-open-sessions-do)).
+With Codex 0.180 the hop also restarts Codex's background server, so `codex`
+windows that are open carry on as the new account. If the server does not take
+the login up, the hop says so and exits 1, and the same command tries again.
+Sessions that run on their own (`codex exec`, and windows opened with `-p`, `-c`
+or `--no-daemon`) keep the login they started with, and the hop says what happens
+to them and when (see [how it works](how-it-works.md#what-open-sessions-do)).
 
 It stops with nothing changed when:
 
 - the account is open in a `chop run` session, because two copies of one login
   renew apart and one of them is signed out (`--yes` goes ahead anyway);
+- a chat on the background server has an answer running, or codexhop cannot tell.
+  In a terminal it asks. `--yes` goes ahead: Codex waits up to a minute for the
+  answer and then cuts it off;
 - a `codex` session has the live login open and that login's access token is
   within 5 minutes of running out, so the session's next request renews it and a
   hop at that moment can cost the account its login (`--yes` goes ahead anyway);
@@ -60,12 +66,14 @@ never runs by itself.
 
 Runs `codex` as that account in this terminal only, without touching the live
 login. Everything after the name goes to `codex`, so `chop run work resume
---last` works.
+--last` reopens the last chat `work` started. For a chat another account started,
+use `chop run work resume` and pick it.
 
 The session gets its own Codex home, `codexhop/run/<name>/`, holding the
 account's login and links to everything else in your Codex home, so it has your
-config, rules, skills, history and sessions. When the session ends, a login it
-renewed is saved back to the account.
+config, rules, skills, history and sessions. When the account's last session ends,
+a login it renewed is saved back, and the background server Codex started for it
+is stopped, because it holds a copy of that login.
 
 If the account is the live one, this is plain `codex`. The exit status is
 codex's. For a provider, `chop run <provider>` replaces itself with
@@ -257,6 +265,9 @@ Checks the setup and says what is wrong:
 - two saved accounts holding one login;
 - logins due for renewal, and saved copies older than the live login or a run
   home's (`--fix` saves the newer one);
+- a background server signed in as somebody else than the live login (`--fix`
+  restarts it when no answer is running), or one a finished `chop run` session
+  left behind (`--fix` stops it);
 - a pointer to an account that is gone, run homes of deleted accounts and
   leftover temporary files (`--fix` clears them);
 - `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` set in the environment;
