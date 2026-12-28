@@ -100,7 +100,7 @@ it like any account:
 
 ```bash
 chop provider add azure --azure https://my-resource.openai.azure.com --model my-deployment
-chop provider add bedrock --bedrock --region us-west-2
+chop provider add bedrock --bedrock --region us-east-1 --model openai.gpt-6.3-astra
 chop azure       # new `codex` sessions run on Azure
 chop home        # and back to a ChatGPT account
 ```
@@ -111,7 +111,7 @@ $ chop
 1.    home     me@gmail.com                                        plus
 2.    work     me@company.com                                      business
 3. *  azure    azure, my-resource.openai.azure.com, my-deployment  provider
-4.    bedrock  amazon-bedrock, us-west-2                           provider
+4.    bedrock  amazon-bedrock, us-east-1, openai.gpt-6.3-astra     provider
 
 hop to which? [1-4, Enter to stay]
 ```
@@ -148,8 +148,9 @@ the provider in one terminal. Codex started by an editor extension or an app doe
 not go through your shell's function, so it keeps using the ChatGPT login.
 
 What has been checked: Codex 0.166.0 starts on these profiles and shows the
-profile's model, through the `codex` function after a hop. Sending a request to
-Azure or Bedrock this way has not been tested yet.
+profile's model, through the `codex` function after a hop. With Codex 0.180.0,
+Amazon Bedrock answered requests both ways, after a hop and through `chop run`.
+No request has been sent to Azure this way yet.
 
 ### Usage for every account
 

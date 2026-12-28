@@ -96,7 +96,7 @@ import time
 import unicodedata
 import urllib.parse
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 PROG = "codexhop"
 DEFAULT_ALIAS = "chop"
 
@@ -1648,7 +1648,10 @@ def cmd_run(name=None, rest=None, **_):
 PROFILE_SUFFIX = ".config.toml"
 MADE_BY = "# Written by codexhop"
 WRAP_VAR = "CODEXHOP_WRAP"  # set by the shell glue's `codex` function
-BUILTIN_PROVIDERS = {"openai", "amazon-bedrock", "ollama", "lmstudio", "gcp"}
+BUILTIN_PROVIDERS = {"openai", "amazon-bedrock", "amazon-bedrock-runtime", "ollama", "lmstudio", "gcp"}
+# Bedrock has two doors and Codex a provider for each. A cross-Region profile (global., us.) is served only by
+# Bedrock Runtime; an in-Region model (openai.) only by Mantle, which is also the one with web search.
+BEDROCK_PROFILE = re.compile(r"^[a-z]+\.openai\.")
 
 # `codex --profile` is taken by the interactive screen and these commands. The
 # others (login, update, doctor, ...) have no profile, so they run as plain codex.
@@ -2039,7 +2042,8 @@ def provider_add(argv: list[str]):
                            "(the /openai/v1 part is added)")
     kind.add_argument("--bedrock", action="store_true", help="Amazon Bedrock")
     kind.add_argument("--base-url", metavar="URL", help="any other endpoint that speaks the Responses API")
-    p.add_argument("--model", help="the model, or for Azure the deployment name (required for --azure)")
+    p.add_argument("--model", help="the model, or for Azure the deployment name (required for --azure). For "
+                                   "Bedrock: openai.<model> in one Region, or global.openai.<model>")
     p.add_argument("--env-key", metavar="VAR", help="the variable Codex reads the key from (Azure default: "
                                                     "AZURE_OPENAI_API_KEY)")
     p.add_argument("--region", help="--bedrock: the AWS region")
@@ -2068,7 +2072,8 @@ def provider_add(argv: list[str]):
         if a.env_key:
             die("Amazon Bedrock takes its credentials from your AWS settings; --env-key does not apply.",
                 USAGE_EXIT)
-        lines.append('model_provider = "amazon-bedrock"')
+        bedrock = "amazon-bedrock-runtime" if BEDROCK_PROFILE.match(a.model or "") else "amazon-bedrock"
+        lines.append(f"model_provider = {_toml(bedrock)}")
     else:
         if a.region or a.aws_profile:
             die("--region and --aws-profile belong to --bedrock.", USAGE_EXIT)
@@ -2083,7 +2088,7 @@ def provider_add(argv: list[str]):
     lines.append("")
     if a.bedrock:
         aws = [f"{k} = {_toml(v)}" for k, v in (("region", a.region), ("profile", a.aws_profile)) if v]
-        lines += (["[model_providers.amazon-bedrock.aws]", *aws] if aws else
+        lines += ([f"[model_providers.{bedrock}.aws]", *aws] if aws else
                   ["# Region and credentials come from your AWS settings (AWS_PROFILE, AWS_REGION, ~/.aws)."])
     else:
         env_key = a.env_key or ("AZURE_OPENAI_API_KEY" if a.azure else None)
@@ -2101,6 +2106,10 @@ def provider_add(argv: list[str]):
         set_provider_setting(name, "launcher", a.launcher)
     d = provider_details(name)
     print(f"added provider {GREEN}{name}{OFF} ({provider_summary(d)}), written to {path}")
+    if a.bedrock and not a.region and not a.launcher and not (
+            os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")):
+        print(f"{DIM}No region given. A Bedrock API key (AWS_BEARER_TOKEN_BEDROCK) needs one: add --region, or "
+              f"set AWS_REGION.{OFF}")
     if d["envKey"] and not a.launcher:
         print(f"{DIM}Codex reads the key from ${d['envKey']}. {PROG} never stores it.{OFF}")
     print(f"{DIM}hop to it with `{PROG} {name}`, or run it in one terminal with `{PROG} run {name}`.{OFF}")

@@ -285,8 +285,13 @@ a launcher in that file is not used.
 Checked on 6 November 2026 with Codex 0.166.0 started through the real function
 after a hop: the header showed the Azure profile's model, and for a Bedrock
 profile with no model set, Codex's own Bedrock default. That checks the
-profile is picked up. It does not check a request: none was sent to Azure or
-Bedrock.
+profile is picked up. It does not check a request.
+
+Checked on 28 December 2026 with Codex 0.180.0 and a Bedrock API key in
+`AWS_BEARER_TOKEN_BEDROCK`: GPT-6 Luna in us-east-1 answered as
+`openai.gpt-6-luna` through `amazon-bedrock`, after a hop and through
+`chop run`, and as `global.openai.gpt-6-luna` through `amazon-bedrock-runtime`,
+through `chop run`. No request was sent to Azure.
 
 ## What codexhop does not do
 

@@ -99,12 +99,13 @@ the pointer is read by `chop launch`, which the `codex` function from
 Writes `$CODEX_HOME/<name>.config.toml` (mode 600). It refuses to overwrite a
 file that exists and to use the name of an account or a command. With
 `--base-url` the name is also the provider's id in the file, so it cannot be one
-Codex has built in (`openai`, `amazon-bedrock`, `ollama`, `lmstudio`, `gcp`).
+Codex has built in (`openai`, `amazon-bedrock`,
+`amazon-bedrock-runtime`, `ollama`, `lmstudio`, `gcp`).
 
 | Option | Meaning |
 |---|---|
 | `--azure ENDPOINT` | Azure OpenAI. `https://<resource>.openai.azure.com` gets `/openai/v1` added; a full address is used as given. Needs `--model`, because Azure runs the deployment you name. |
-| `--bedrock` | Amazon Bedrock. Credentials and region come from your AWS settings unless you pass the next two. |
+| `--bedrock` | Amazon Bedrock. Credentials and region come from your AWS settings unless you pass the next two. `--model` decides which of Codex's two Bedrock providers is written: `openai.<model>` runs in one Region through `amazon-bedrock`, and `global.openai.<model>` or `us.openai.<model>` runs through `amazon-bedrock-runtime`. |
 | `--region REGION`, `--aws-profile PROFILE` | `--bedrock` only: written to the profile's `aws` table. |
 | `--base-url URL` | Any other endpoint that speaks the Responses API. It needs a host and, if it has a port, plain digits from 0 to 65535; no user name, password or `?query`. |
 | `--model MODEL` | the model, or for Azure the deployment name. Left out for Bedrock and `--base-url`, Codex picks its own default. |

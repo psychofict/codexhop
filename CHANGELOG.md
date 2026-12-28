@@ -6,6 +6,23 @@ All notable changes to codexhop are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-28
+
+### Fixed
+
+- `chop provider add --bedrock --model global.openai...` wrote a profile that
+  could not answer. Codex has two Bedrock providers, and a cross-Region model
+  (`global.` or `us.`) is served only by `amazon-bedrock-runtime`. codexhop now
+  picks the provider from the model name, and `amazon-bedrock` stays the one for
+  `openai.<model>` in one Region.
+
+### Added
+
+- `provider add --bedrock` without a region says that a Bedrock API key needs
+  one.
+- Requests to Bedrock through codexhop have now been tested, after a hop and with
+  `chop run`. The docs say so, and their example uses a region that has GPT-6.
+
 ## [1.2.0] - 2026-12-28
 
 ### Fixed

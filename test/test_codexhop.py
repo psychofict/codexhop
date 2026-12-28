@@ -1194,6 +1194,14 @@ class Providers(Base):
                           "--model", "dep1")
         self.assertIn("AZURE_OPENAI_API_KEY", p.stdout)
         self.run_tool("provider", "add", "bd", "--bedrock", "--region", "us-west-2", "--aws-profile", "work")
+        for model, provider in (("openai.gpt-6.3-astra", "amazon-bedrock"),
+                                ("global.openai.gpt-6.3-astra", "amazon-bedrock-runtime"),
+                                ("us.openai.gpt-6.3-astra", "amazon-bedrock-runtime")):
+            name = "bd-" + model.split(".")[0]
+            self.run_tool("provider", "add", name, "--bedrock", "--region", "us-east-1", "--model", model)
+            d = self.providers()[name]
+            self.assertEqual((d["provider"], d["region"], d["model"]), (provider, "us-east-1", model))
+            self.run_tool("provider", "rm", name)
         self.run_tool("provider", "add", "local", "--base-url", "http://127.0.0.1:11434/v1",
                       "--env-key", "LOCAL_KEY")
         got = self.providers()
