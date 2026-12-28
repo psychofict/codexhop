@@ -2108,8 +2108,8 @@ def provider_add(argv: list[str]):
     print(f"added provider {GREEN}{name}{OFF} ({provider_summary(d)}), written to {path}")
     if a.bedrock and not a.region and not a.launcher and not (
             os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")):
-        print(f"{DIM}No region given. A Bedrock API key (AWS_BEARER_TOKEN_BEDROCK) needs one: add --region, or "
-              f"set AWS_REGION.{OFF}")
+        print(f"{DIM}No region given. A Bedrock API key (AWS_BEARER_TOKEN_BEDROCK) needs one: add --region, "
+              f"or set AWS_REGION.{OFF}")
     if d["envKey"] and not a.launcher:
         print(f"{DIM}Codex reads the key from ${d['envKey']}. {PROG} never stores it.{OFF}")
     print(f"{DIM}hop to it with `{PROG} {name}`, or run it in one terminal with `{PROG} run {name}`.{OFF}")
